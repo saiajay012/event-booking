@@ -1,0 +1,22 @@
+{
+  "name": "event-booking",
+  "version": "1.0.0",
+  "description": "Booking backend for limited-capacity events: holds with TTL, idempotent confirm, no oversell.",
+  "main": "src/server.js",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "loadtest": "node scripts/load-test.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1"
+  }
+}
