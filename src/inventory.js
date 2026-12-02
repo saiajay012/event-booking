@@ -72,8 +72,11 @@ function startSweeper(intervalMs = Number(process.env.SWEEP_INTERVAL_MS || 5000)
  */
 function parseSeatRequest(seats) {
   if (Array.isArray(seats)) {
-    if (seats.length < 1 || seats.length > MAX_SEATS_PER_HOLD) {
-      throw badRequest(`Choose 1 to ${MAX_SEATS_PER_HOLD} seats.`);
+    if (seats.length < 1) {
+      throw badRequest("Choose at least 1 seat.");
+    }
+    if (seats.length > MAX_SEATS_PER_HOLD) {
+      throw badRequest(`You can hold at most ${MAX_SEATS_PER_HOLD} seats at a time.`);
     }
     if (!seats.every((s) => Number.isInteger(s) && s >= 1)) {
       throw badRequest("Seat numbers must be whole numbers starting at 1.");
@@ -82,7 +85,7 @@ function parseSeatRequest(seats) {
     return { count: seats.length, numbers: [...seats].sort((a, b) => a - b) };
   }
   if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS_PER_HOLD) {
-    throw badRequest(`seats must be a list of seat numbers, or a whole number from 1 to ${MAX_SEATS_PER_HOLD}.`);
+    throw badRequest(`seats must be a whole number from 1 to ${MAX_SEATS_PER_HOLD}, or a list of seat numbers.`);
   }
   return { count: seats, numbers: null };
 }
