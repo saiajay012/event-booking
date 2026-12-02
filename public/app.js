@@ -146,7 +146,7 @@ async function authView() {
   let mode = "login";
   const draw = () => {
     view().innerHTML = `
-    <div class="hero small"><div><h1>Your journey, our priority.</h1><p>Pick your exact seat. Nobody else can take it while it's yours.</p></div><div class="bus-emoji" aria-hidden="true">🚌</div></div>
+    <div class="hero small"><div><span class="badge">PVT Travels</span><h1>Your journey,<br>our priority.</h1><p>Pick your exact seat — nobody else can take it while it's yours.</p></div><div class="bus-emoji" aria-hidden="true">🚌</div></div>
     <div class="auth panel">
       <div class="tabs">
         <button data-m="login" class="${mode === "login" ? "on" : ""}">Log in</button>
@@ -204,18 +204,17 @@ function busCard(t) {
 async function tripsView() {
   const cityOpts = (sel) => `<option value="">Any</option>` + CITIES.map((c) => `<option ${sel === c ? "selected" : ""}>${c}</option>`).join("");
   view().innerHTML = `
-    <div class="hero"><div><span class="badge">TRAVEL SMART · TRAVEL SAFE</span>
-      <h1>The journey is just as beautiful as the destination.</h1>
-      <p>Live seat availability. Your seat is locked for you while you book.</p></div>
-      <div class="bus-emoji" aria-hidden="true">🚌</div><div class="road"></div></div>
+    <div class="page-header">
+      <div><h1>Search Buses</h1><p class="muted">Live availability · seat locked while you book</p></div>
+      ${session.user.role === "organiser" ? `<a class="btn" href="/trips/new">+ Add a trip</a>` : ""}
+    </div>
     <form class="searchbox" id="searchForm">
       <div><label>From</label><select name="from">${cityOpts(search.from)}</select></div>
       <div><label>To</label><select name="to">${cityOpts(search.to)}</select></div>
       <div><label>Date</label><input type="date" name="date" value="${search.date}"></div>
       <div><label>Bus type</label><select name="type"><option value="all">All types</option>${BUS_TYPES.map((t) => `<option ${search.type === t ? "selected" : ""}>${t}</option>`).join("")}</select></div>
     </form>
-    <div class="row" style="margin-top:26px"><div><h2 style="margin:0">Available buses</h2><p class="muted" id="count">Loading…</p></div>
-      ${session.user.role === "organiser" ? `<a class="btn" href="/trips/new">+ Add a trip</a>` : ""}</div>
+    <div class="row" style="margin-top:26px"><div><h2 style="margin:0">Available buses</h2><p class="muted" id="count">Loading…</p></div></div>
     <div id="results"></div>`;
 
   const form = $("#searchForm");
@@ -245,19 +244,20 @@ async function newTripView() {
   if (session.user.role !== "organiser") { view().innerHTML = `<div class="panel empty">Only bus operators can add trips.</div>`; return; }
   const cityList = `<datalist id="cities">${CITIES.map((c) => `<option value="${c}">`).join("")}</datalist>`;
   view().innerHTML = `
-    <a href="/trips" class="muted">← Back to buses</a>
-    <h1 style="margin-top:12px">Add a bus trip</h1>
+    <div class="page-header">
+      <div><a href="/trips" class="back-link">← Back to buses</a><h1>Add a bus trip</h1></div>
+    </div>
     <form class="panel form-grid" id="tripForm">
       ${cityList}
-      <div class="span2"><label>Operator / bus name</label><input name="name" required maxlength="120" placeholder="Orange Private Travels"></div>
+      <div class="span2"><label>Operator / bus name</label><input name="name" required maxlength="120" placeholder="e.g. Orange Private Travels"></div>
       <div><label>From</label><input name="from" list="cities" required maxlength="60" placeholder="Kadapa"></div>
       <div><label>To</label><input name="to" list="cities" required maxlength="60" placeholder="Hyderabad"></div>
       <div><label>Departure</label><input name="startsAt" type="datetime-local" required></div>
-      <div><label>Boarding point</label><input name="venue" maxlength="120" placeholder="Kadapa RTC Complex"></div>
+      <div><label>Boarding point</label><input name="venue" maxlength="120" placeholder="e.g. Kadapa RTC Complex"></div>
       <div><label>Bus type</label><select name="busType">${BUS_TYPES.map((t) => `<option>${t}</option>`).join("")}</select></div>
-      <div><label>Seats</label><input name="capacity" type="number" min="1" max="60" required value="24"></div>
+      <div><label>Total seats</label><input name="capacity" type="number" min="1" max="60" required value="24"></div>
       <div><label>Fare per seat (₹)</label><input name="fare" type="number" min="0" max="100000" required value="1200"></div>
-      <div class="span2"><button class="btn">Add trip</button></div>
+      <div class="span2"><button class="btn" style="min-width:140px">Add trip</button></div>
     </form>`;
   const form = $("#tripForm");
   form.busType.onchange = () => { form.capacity.value = isSleeper(form.busType.value) ? 24 : 36; };
@@ -320,7 +320,7 @@ async function tripView(id) {
     const pick = [...selected].sort((a, b) => a - b);
 
     view().innerHTML = `
-      <a href="/trips" class="muted">← Back to buses</a>
+      <a href="/trips" class="back-link">← Back to buses</a>
       <div class="panel trip-head">
         <div><h1>${route(t)}</h1>
           <p class="muted">${esc(t.name)} · ${esc(t.busType || "")} · ${fmtDate(t.startsAt)} ${fmtTime(t.startsAt)}${t.venue ? " · Boarding: " + esc(t.venue) : ""}</p></div>
@@ -347,7 +347,7 @@ async function tripView(id) {
         <div class="side">
           <div class="panel">
             <h2>Your selection</h2>
-            <p>${pick.length ? `<b>${seatList(pick, t.capacity, t.busType)}</b>` : `<span class="muted">Tap free seats on the map (up to 10).</span>`}</p>
+            <p>${pick.length ? `<b>${seatList(pick, t.capacity, t.busType)}</b>` : `<span class="muted">Tap free seats on the map.</span>`}</p>
             <div class="row" style="margin:12px 0"><span class="muted">Total</span><span class="total">${money((t.fare || 0) * pick.length)}</span></div>
             <button class="btn" id="holdBtn" style="width:100%" ${pick.length ? "" : "disabled"}>Hold ${pick.length || ""} seat${pick.length === 1 ? "" : "s"}</button>
             <p class="muted" style="margin-top:10px">Held seats are yours for 2 minutes. Confirm before the timer ends.</p>
@@ -364,7 +364,6 @@ async function tripView(id) {
     view().querySelectorAll(".seat[data-seat]:not(:disabled)").forEach((b) => (b.onclick = () => {
       const n = Number(b.dataset.seat);
       if (selected.has(n)) selected.delete(n);
-      else if (selected.size >= 10) return toast("You can hold up to 10 seats at a time.", true);
       else selected.add(n);
       draw().catch((e) => toast(e.message, true));
     }));
