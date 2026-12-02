@@ -22,6 +22,8 @@ function createApp() {
 
   app.use(express.static(path.join(__dirname, "..", "public")));
 
+  app.get("/{*path}", (_req, res) => res.sendFile(path.join(__dirname, "..", "public", "index.html")));
+
   // eslint-disable-next-line no-unused-vars
   app.use((err, _req, res, _next) => {
     if (err instanceof AppError) {

@@ -87,34 +87,50 @@ function startTicking(onExpire) {
 
 // ---------- router ----------
 const routes = [
-  [/^#\/login$/, authView],
-  [/^#\/trips$/, tripsView],
-  [/^#\/trips\/new$/, newTripView],
-  [/^#\/trips\/(\d+)$/, tripView],
-  [/^#\/mine$/, mineView],
+  [/^\/login$/, authView],
+  [/^\/trips$/, tripsView],
+  [/^\/trips\/new$/, newTripView],
+  [/^\/trips\/(\d+)$/, tripView],
+  [/^\/mine$/, mineView],
 ];
+
+function navigate(path) {
+  history.pushState(null, "", path);
+  render();
+}
 
 function render() {
   clearTimers();
-  if (!session && location.hash !== "#/login") { location.hash = "#/login"; return; }
-  if (session && (location.hash === "" || location.hash === "#/login")) { location.hash = "#/trips"; return; }
+  const path = location.pathname;
+  if (!session && path !== "/login") { history.replaceState(null, "", "/login"); render(); return; }
+  if (session && (path === "/" || path === "/login")) { history.replaceState(null, "", "/trips"); render(); return; }
   renderNav();
   for (const [re, fn] of routes) {
-    const m = location.hash.match(re);
+    const m = path.match(re);
     if (m) return fn(...m.slice(1)).catch((e) => toast(e.message, true));
   }
-  location.hash = "#/trips";
+  history.replaceState(null, "", "/trips");
+  render();
 }
-window.addEventListener("hashchange", render);
+window.addEventListener("popstate", render);
+
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[href]");
+  if (!a) return;
+  const url = new URL(a.href, location.origin);
+  if (url.origin !== location.origin || url.pathname.startsWith("/api")) return;
+  e.preventDefault();
+  navigate(url.pathname);
+});
 
 function renderNav() {
   const nav = $("#nav");
   if (!session) { nav.innerHTML = ""; return; }
-  const link = (h, t) => `<a href="${h}" class="${location.hash === h ? "active" : ""}">${t}</a>`;
+  const link = (h, t) => `<a href="${h}" class="${location.pathname === h ? "active" : ""}">${t}</a>`;
   nav.innerHTML =
-    link("#/trips", "Search buses") +
-    (session.user.role === "organiser" ? link("#/trips/new", "Add a trip") : "") +
-    link("#/mine", "My bookings") +
+    link("/trips", "Search buses") +
+    (session.user.role === "organiser" ? link("/trips/new", "Add a trip") : "") +
+    link("/mine", "My bookings") +
     `<span class="who">${esc(session.user.name)} · ${esc(session.user.role)}</span>` +
     `<button id="logout">Log out</button>`;
   $("#logout").onclick = logout;
@@ -122,7 +138,7 @@ function renderNav() {
 
 function logout() {
   session = null; store.del("session");
-  location.hash = "#/login"; render();
+  navigate("/login");
 }
 
 // ---------- login / signup ----------
@@ -154,7 +170,7 @@ async function authView() {
         if (mode === "signup") Object.assign(body, { name: f.get("name"), role: f.get("organiser") ? "organiser" : "user" });
         session = await api("POST", "/api/auth/" + mode, body);
         store.set("session", session);
-        location.hash = "#/trips";
+        navigate("/trips");
       } catch (err) { toast(err.message, true); btn.disabled = false; }
     };
   };
@@ -180,7 +196,7 @@ function busCard(t) {
         <div class="bar"><i class="b" style="width:${(100 * t.booked / t.capacity).toFixed(1)}%"></i><i class="h" style="width:${(100 * t.held / t.capacity).toFixed(1)}%"></i></div>
         <span class="muted"><b style="color:var(--green)">${t.available}</b> seats left${t.held ? ` · ${t.held} on hold` : ""}${t.venue ? " · Boarding: " + esc(t.venue) : ""}</span>
       </div>
-      <a class="btn ${sold ? "disabled" : ""}" href="#/trips/${t.id}">${sold ? "Sold out" : "View seats →"}</a>
+      <a class="btn ${sold ? "disabled" : ""}" href="/trips/${t.id}">${sold ? "Sold out" : "View seats →"}</a>
     </div>
   </div>`;
 }
@@ -199,7 +215,7 @@ async function tripsView() {
       <div><label>Bus type</label><select name="type"><option value="all">All types</option>${BUS_TYPES.map((t) => `<option ${search.type === t ? "selected" : ""}>${t}</option>`).join("")}</select></div>
     </form>
     <div class="row" style="margin-top:26px"><div><h2 style="margin:0">Available buses</h2><p class="muted" id="count">Loading…</p></div>
-      ${session.user.role === "organiser" ? `<a class="btn" href="#/trips/new">+ Add a trip</a>` : ""}</div>
+      ${session.user.role === "organiser" ? `<a class="btn" href="/trips/new">+ Add a trip</a>` : ""}</div>
     <div id="results"></div>`;
 
   const form = $("#searchForm");
@@ -229,7 +245,7 @@ async function newTripView() {
   if (session.user.role !== "organiser") { view().innerHTML = `<div class="panel empty">Only bus operators can add trips.</div>`; return; }
   const cityList = `<datalist id="cities">${CITIES.map((c) => `<option value="${c}">`).join("")}</datalist>`;
   view().innerHTML = `
-    <a href="#/trips" class="muted">← Back to buses</a>
+    <a href="/trips" class="muted">← Back to buses</a>
     <h1 style="margin-top:12px">Add a bus trip</h1>
     <form class="panel form-grid" id="tripForm">
       ${cityList}
@@ -255,7 +271,7 @@ async function newTripView() {
         capacity: Number(f.get("capacity")), fare: Number(f.get("fare")),
       });
       toast("Trip added.");
-      location.hash = "#/trips/" + event.id;
+      navigate("/trips/" + event.id);
     } catch (err) { toast(err.message, true); }
   };
 }
@@ -304,7 +320,7 @@ async function tripView(id) {
     const pick = [...selected].sort((a, b) => a - b);
 
     view().innerHTML = `
-      <a href="#/trips" class="muted">← Back to buses</a>
+      <a href="/trips" class="muted">← Back to buses</a>
       <div class="panel trip-head">
         <div><h1>${route(t)}</h1>
           <p class="muted">${esc(t.name)} · ${esc(t.busType || "")} · ${fmtDate(t.startsAt)} ${fmtTime(t.startsAt)}${t.venue ? " · Boarding: " + esc(t.venue) : ""}</p></div>
@@ -381,7 +397,7 @@ function holdRow(h, t = h.trip) {
   return `<div class="item">
     <div><span class="pill ${status}">HOLD · ${status}</span>
       <div style="margin-top:6px"><b>${h.seats} seat(s)</b>${h.seatNumbers?.length && cap ? ` · ${seatList(h.seatNumbers, cap, t.busType)}` : h.seatNumbers?.length ? ` · seats ${h.seatNumbers.join(", ")}` : ""}</div>
-      ${h.trip ? `<div class="muted"><a href="#/trips/${esc(h.eventId)}">${route(h.trip)}</a> · ${fmtDate(h.trip.departsAt)} ${fmtTime(h.trip.departsAt)}</div>` : ""}</div>
+      ${h.trip ? `<div class="muted"><a href="/trips/${esc(h.eventId)}">${route(h.trip)}</a> · ${fmtDate(h.trip.departsAt)} ${fmtTime(h.trip.departsAt)}</div>` : ""}</div>
     ${active ? `<div class="row">
       <span class="muted">expires in <span class="timer" data-expires="${esc(h.expiresAt)}">${fmt(secondsLeft(h.expiresAt))}</span></span>
       <button class="btn small" data-confirm="${esc(h.id)}">Confirm</button>
@@ -480,7 +496,7 @@ async function mineView() {
       <h1>My bookings</h1>
       ${active.length ? `<div class="panel"><h2>Waiting for confirmation</h2>${active.map((h) => holdRow(h)).join("")}</div>` : ""}
       <h2 style="margin-top:24px">Tickets</h2>
-      ${bookings.length ? bookings.map(ticket).join("") : `<div class="panel empty">No tickets yet. <a href="#/trips">Search buses →</a></div>`}
+      ${bookings.length ? bookings.map(ticket).join("") : `<div class="panel empty">No tickets yet. <a href="/trips">Search buses →</a></div>`}
       ${past.length ? `<div class="panel"><h2>Hold history</h2>${past.map((h) => holdRow(h)).join("")}</div>` : ""}`;
     wireActions(draw);
   };
