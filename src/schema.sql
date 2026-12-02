@@ -59,6 +59,31 @@ CREATE TABLE IF NOT EXISTS bookings (
 CREATE INDEX IF NOT EXISTS bookings_event ON bookings (event_id) WHERE status = 'CONFIRMED';
 CREATE INDEX IF NOT EXISTS bookings_user ON bookings (user_id, created_at DESC);
 
+-- ---------------------------------------------------------------------------
+-- Bus trips: an "event" is one bus trip. ADD COLUMN IF NOT EXISTS keeps this
+-- safe to run against a database created by the earlier version.
+-- ---------------------------------------------------------------------------
+ALTER TABLE events ADD COLUMN IF NOT EXISTS from_city TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS to_city   TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS bus_type  TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS fare      INT CHECK (fare >= 0);
+
+-- Seat numbers are kept on the hold/booking for history (tickets, My bookings).
+ALTER TABLE holds    ADD COLUMN IF NOT EXISTS seat_numbers INT[] NOT NULL DEFAULT '{}';
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS seat_numbers INT[] NOT NULL DEFAULT '{}';
+
+-- One row per seat that is currently taken (by an ACTIVE hold or a CONFIRMED booking).
+-- The PRIMARY KEY (event_id, seat_no) is the seat-level guarantee: the database
+-- will never store two claims on the same seat of the same trip.
+-- Rows are deleted when the hold is cancelled/expires or the booking is cancelled.
+CREATE TABLE IF NOT EXISTS seat_claims (
+  event_id BIGINT NOT NULL REFERENCES events(id),
+  seat_no  INT    NOT NULL CHECK (seat_no >= 1),
+  hold_id  UUID   NOT NULL REFERENCES holds(id),
+  PRIMARY KEY (event_id, seat_no)
+);
+CREATE INDEX IF NOT EXISTS seat_claims_hold ON seat_claims (hold_id);
+
 -- G5: recompute the books from the raw rows, independently of the counter.
 -- One statement = one snapshot, so the numbers are consistent with each other.
 CREATE OR REPLACE VIEW event_ledger AS
@@ -69,5 +94,7 @@ SELECT
   COALESCE((SELECT SUM(h.seats) FROM holds h
             WHERE h.event_id = e.id AND h.status = 'ACTIVE'), 0)::int    AS held,
   COALESCE((SELECT SUM(b.seats) FROM bookings b
-            WHERE b.event_id = e.id AND b.status = 'CONFIRMED'), 0)::int AS booked
+            WHERE b.event_id = e.id AND b.status = 'CONFIRMED'), 0)::int AS booked,
+  -- Seats taken on the seat map; must always equal held + booked.
+  (SELECT COUNT(*) FROM seat_claims c WHERE c.event_id = e.id)::int     AS claimed
 FROM events e;

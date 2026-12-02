@@ -32,13 +32,14 @@ router.get("/me/bookings", async (req, res) => {
   await inventory.sweepExpired();
   const [holds, bookings] = await Promise.all([
     pool.query(
-      `SELECT h.*, e.name AS event_name, now() AS server_time
+      `SELECT h.*, e.name AS event_name, e.from_city, e.to_city, e.bus_type, e.fare, e.starts_at, e.venue, e.capacity AS event_capacity,
+              now() AS server_time
        FROM holds h JOIN events e ON e.id = h.event_id
        WHERE h.user_id = $1 ORDER BY h.created_at DESC LIMIT 100`,
       [req.user.id]
     ),
     pool.query(
-      `SELECT b.*, e.name AS event_name
+      `SELECT b.*, e.name AS event_name, e.from_city, e.to_city, e.bus_type, e.fare, e.starts_at, e.venue, e.capacity AS event_capacity
        FROM bookings b JOIN events e ON e.id = b.event_id
        WHERE b.user_id = $1 ORDER BY b.created_at DESC LIMIT 100`,
       [req.user.id]

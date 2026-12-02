@@ -5,7 +5,7 @@ const { start, stop, api, makeUser, makeEvent, ledger, pool } = require("./helpe
 before(start);
 after(stop);
 
-const reconciled = (l) => l.available === l.capacity - l.held - l.booked;
+const reconciled = (l) => l.available === l.capacity - l.held - l.booked && l.claimed === l.held + l.booked;
 
 describe("G1 - no oversell under concurrency", () => {
   test("100 users race for 10 seats: exactly 10 holds succeed", async () => {
@@ -24,6 +24,9 @@ describe("G1 - no oversell under concurrency", () => {
     assert.equal(l.available, 0);
     assert.equal(l.held, 10);
     assert.ok(reconciled(l));
+    // Auto-assigned seat numbers are 1..10, each exactly once.
+    const seats = results.filter((r) => r.status === 201).flatMap((r) => r.body.hold.seatNumbers).sort((a, b) => a - b);
+    assert.deepEqual(seats, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   });
 
   test("multi-seat holds never exceed capacity (7 seats, 30 requests of 2)", async () => {
@@ -258,5 +261,104 @@ describe("G5 - the books reconcile", () => {
       assert.equal((await ledger(ev.id)).available, before + b.seats);
     }
     assert.ok(reconciled(await ledger(ev.id)));
+  });
+});
+
+describe("Seat map - numbered seats", () => {
+  test("50 users click the SAME seat at once: exactly one gets it", async () => {
+    const org = await makeUser("organiser");
+    const ev = await makeEvent(org, 36);
+    const users = await Promise.all(Array.from({ length: 50 }, () => makeUser()));
+    const results = await Promise.all(users.map((u) =>
+      api("POST", `/api/events/${ev.id}/holds`, { token: u.token, body: { seats: [7] } })));
+    assert.equal(results.filter((r) => r.status === 201).length, 1);
+    const lost = results.filter((r) => r.status === 409);
+    assert.equal(lost.length, 49);
+    assert.ok(lost.every((r) => r.body.error.code === "SEAT_TAKEN"), JSON.stringify(lost[0].body));
+    const l = await ledger(ev.id);
+    assert.deepEqual([l.held, l.available, l.claimed], [1, 35, 1]);
+    assert.ok(reconciled(l));
+  });
+
+  test("overlapping multi-seat requests never share a seat", async () => {
+    const org = await makeUser("organiser");
+    const ev = await makeEvent(org, 8);
+    const users = await Promise.all(Array.from({ length: 40 }, () => makeUser()));
+    const picks = [[1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 1]];
+    const results = await Promise.all(users.map((u, i) =>
+      api("POST", `/api/events/${ev.id}/holds`, { token: u.token, body: { seats: picks[i % picks.length] } })));
+    const won = results.filter((r) => r.status === 201).flatMap((r) => r.body.hold.seatNumbers);
+    assert.equal(new Set(won).size, won.length, "a seat was given twice: " + won);
+    assert.ok(results.every((r) => r.status === 201 || r.status === 409));
+    assert.ok(reconciled(await ledger(ev.id)));
+  });
+
+  test("a seat comes back after cancel, booking cancel, and expiry", async () => {
+    const org = await makeUser("organiser");
+    const a = await makeUser();
+    const b = await makeUser();
+    const ev = await makeEvent(org, 10);
+    const hold = (u, seats) => api("POST", `/api/events/${ev.id}/holds`, { token: u.token, body: { seats } });
+
+    // cancel hold
+    let h = await hold(a, [5]);
+    assert.equal((await hold(b, [5])).status, 409);
+    await api("POST", `/api/holds/${h.body.hold.id}/cancel`, { token: a.token });
+    h = await hold(b, [5]);
+    assert.equal(h.status, 201);
+
+    // confirm, then cancel booking
+    const c = await api("POST", `/api/holds/${h.body.hold.id}/confirm`, { token: b.token, headers: { "Idempotency-Key": "s5" } });
+    assert.deepEqual(c.body.booking.seatNumbers, [5]);
+    assert.equal((await hold(a, [5])).status, 409);
+    await api("POST", `/api/bookings/${c.body.booking.id}/cancel`, { token: b.token });
+
+    // expiry
+    h = await hold(a, [5]);
+    assert.equal(h.status, 201);
+    await pool.query("UPDATE holds SET expires_at = now() - interval '1 second' WHERE id = $1", [h.body.hold.id]);
+    assert.equal((await hold(b, [5])).status, 201);
+    assert.ok(reconciled(await ledger(ev.id)));
+  });
+
+  test("seat map shows held/booked/mine without revealing who", async () => {
+    const org = await makeUser("organiser");
+    const a = await makeUser();
+    const b = await makeUser();
+    const ev = await makeEvent(org, 4);
+    const h = await api("POST", `/api/events/${ev.id}/holds`, { token: a.token, body: { seats: [1, 2] } });
+    await api("POST", `/api/holds/${h.body.hold.id}/confirm`, { token: a.token, headers: { "Idempotency-Key": "m1" } });
+    await api("POST", `/api/events/${ev.id}/holds`, { token: b.token, body: { seats: [4] } });
+
+    const asA = (await api("GET", `/api/events/${ev.id}`, { token: a.token })).body.seats;
+    assert.deepEqual(asA.map((s) => [s.no, s.state, s.mine]),
+      [[1, "booked", true], [2, "booked", true], [3, "free", false], [4, "held", false]]);
+    const asB = (await api("GET", `/api/events/${ev.id}`, { token: b.token })).body.seats;
+    assert.deepEqual(asB.map((s) => s.mine), [false, false, false, true]);
+    assert.ok(asB.every((s) => Object.keys(s).sort().join() === "mine,no,state"));
+  });
+
+  test("bad seat numbers are rejected without touching inventory", async () => {
+    const org = await makeUser("organiser");
+    const a = await makeUser();
+    const ev = await makeEvent(org, 6);
+    for (const seats of [[], [0], [7], [2, 2], [1.5], ["3"], Array.from({ length: 11 }, (_, i) => i + 1)]) {
+      const r = await api("POST", `/api/events/${ev.id}/holds`, { token: a.token, body: { seats } });
+      assert.equal(r.status, 400, JSON.stringify(seats));
+    }
+    const l = await ledger(ev.id);
+    assert.deepEqual([l.available, l.claimed], [6, 0]);
+  });
+
+  test("trip details are validated", async () => {
+    const org = await makeUser("organiser");
+    const post = (body) => api("POST", "/api/events", { token: org.token, body: { name: "Orange Travels", capacity: 36, ...body } });
+    assert.equal((await post({ from: "Kadapa", to: "kadapa" })).status, 400);
+    assert.equal((await post({ busType: "Rocket" })).status, 400);
+    assert.equal((await post({ fare: -5 })).status, 400);
+    assert.equal((await post({ capacity: 61 })).status, 400);
+    const ok = await post({ from: "Kadapa", to: "Hyderabad", busType: "AC Sleeper", fare: 1200, startsAt: "2026-12-10T21:00:00+05:30" });
+    assert.equal(ok.status, 201);
+    assert.deepEqual([ok.body.event.from, ok.body.event.to, ok.body.event.busType, ok.body.event.fare], ["Kadapa", "Hyderabad", "AC Sleeper", 1200]);
   });
 });

@@ -26,14 +26,19 @@ function assertUuid(id, what) {
  * A hold can only be expired once because of `WHERE status = 'ACTIVE'`.
  * Called lazily before every read/hold (scoped to one event) and by a background sweeper.
  */
-async function sweepExpired(eventId = null, client = pool) {
+async function sweepExpired(eventId = null, client = null) {
+  // Run in its own transaction (with deadlock retry) unless the caller gives one.
+  if (!client) return tx((c) => sweepExpired(eventId, c));
   const params = eventId == null ? [] : [eventId];
   const { rowCount } = await client.query(
     `WITH expired AS (
        UPDATE holds SET status = 'EXPIRED', updated_at = now()
        WHERE status = 'ACTIVE' AND expires_at <= now()
        ${eventId == null ? "" : "AND event_id = $1"}
-       RETURNING event_id, seats
+       RETURNING id, event_id, seats
+     ), freed AS (
+       -- free the seats on the seat map too
+       DELETE FROM seat_claims WHERE hold_id IN (SELECT id FROM expired)
      ), per_event AS (
        SELECT event_id, SUM(seats)::int AS seats FROM expired GROUP BY event_id
      )
@@ -60,36 +65,103 @@ function startSweeper(intervalMs = Number(process.env.SWEEP_INTERVAL_MS || 5000)
   return () => clearInterval(timer);
 }
 
-/** G1: place a hold. The conditional UPDATE is the oversell guard. */
-async function createHold(userId, eventId, seats) {
-  if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS_PER_HOLD) {
-    throw badRequest(`seats must be a whole number from 1 to ${MAX_SEATS_PER_HOLD}.`);
+/**
+ * Parse `seats` from the request:
+ *   - an array of seat numbers, e.g. [3, 4]  -> hold exactly those seats
+ *   - a whole number, e.g. 2                -> hold that many, lowest free seats first
+ */
+function parseSeatRequest(seats) {
+  if (Array.isArray(seats)) {
+    if (seats.length < 1 || seats.length > MAX_SEATS_PER_HOLD) {
+      throw badRequest(`Choose 1 to ${MAX_SEATS_PER_HOLD} seats.`);
+    }
+    if (!seats.every((s) => Number.isInteger(s) && s >= 1)) {
+      throw badRequest("Seat numbers must be whole numbers starting at 1.");
+    }
+    if (new Set(seats).size !== seats.length) throw badRequest("The same seat was chosen twice.");
+    return { count: seats.length, numbers: [...seats].sort((a, b) => a - b) };
   }
+  if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS_PER_HOLD) {
+    throw badRequest(`seats must be a list of seat numbers, or a whole number from 1 to ${MAX_SEATS_PER_HOLD}.`);
+  }
+  return { count: seats, numbers: null };
+}
+
+/**
+ * G1: place a hold. Two database guarantees, both inside one transaction:
+ *  1. Seat COUNT: the conditional UPDATE on events.available (+ its CHECK constraint).
+ *  2. Seat NUMBERS: INSERT into seat_claims, whose PRIMARY KEY (event_id, seat_no)
+ *     makes the same seat impossible to claim twice. A clash raises 23505, the whole
+ *     transaction rolls back (including the counter), and the user gets 409 SEAT_TAKEN.
+ */
+async function createHold(userId, eventId, seatsInput) {
+  const req = parseSeatRequest(seatsInput);
   await sweepExpired(eventId); // free any lapsed seats first, so they are bookable again
 
-  return tx(async (c) => {
-    // Atomic check-and-decrement. Concurrent requests queue on the event row lock;
-    // each re-evaluates `available >= $2` against the latest committed value.
-    const dec = await c.query(
-      `UPDATE events SET available = available - $2
-       WHERE id = $1 AND available >= $2
-       RETURNING available`,
-      [eventId, seats]
-    );
-    if (dec.rowCount === 0) {
-      const ev = await c.query("SELECT available FROM events WHERE id = $1", [eventId]);
-      if (ev.rowCount === 0) throw notFound("Event not found.");
-      throw new AppError(409, "NOT_ENOUGH_SEATS",
-        `Only ${ev.rows[0].available} seat(s) left.`, { available: ev.rows[0].available });
+  try {
+    return await tx(async (c) => {
+      // Atomic check-and-decrement. Concurrent holds on this trip queue on the event
+      // row lock; each re-evaluates `available >= $2` against the latest committed value.
+      const dec = await c.query(
+        `UPDATE events SET available = available - $2
+         WHERE id = $1 AND available >= $2
+         RETURNING available, capacity`,
+        [eventId, req.count]
+      );
+      if (dec.rowCount === 0) {
+        const ev = await c.query("SELECT available FROM events WHERE id = $1", [eventId]);
+        if (ev.rowCount === 0) throw notFound("Trip not found.");
+        throw new AppError(409, "NOT_ENOUGH_SEATS",
+          `Only ${ev.rows[0].available} seat(s) left.`, { available: ev.rows[0].available });
+      }
+      const { capacity } = dec.rows[0];
+
+      let numbers = req.numbers;
+      if (numbers) {
+        const bad = numbers.filter((n) => n > capacity);
+        if (bad.length) throw badRequest(`This bus only has seats 1 to ${capacity}.`);
+      } else {
+        // Auto-assign: lowest seat numbers with no claim. We hold the event row lock,
+        // so no other hold on this trip can run between this read and our insert.
+        const free = await c.query(
+          `SELECT s FROM generate_series(1, $2::int) s
+           WHERE NOT EXISTS (SELECT 1 FROM seat_claims WHERE event_id = $1 AND seat_no = s)
+           ORDER BY s LIMIT $3`,
+          [eventId, capacity, req.count]
+        );
+        numbers = free.rows.map((r) => r.s);
+        // Can only happen if the counter and the seat map disagree; refuse rather than guess.
+        if (numbers.length < req.count) throw new AppError(409, "NOT_ENOUGH_SEATS", "Not enough free seats.");
+      }
+
+      const { rows } = await c.query(
+        `INSERT INTO holds (event_id, user_id, seats, seat_numbers, expires_at)
+         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+         RETURNING *, now() AS server_time`,
+        [eventId, userId, req.count, numbers, HOLD_TTL_SECONDS]
+      );
+      // The seat-level guarantee: PRIMARY KEY (event_id, seat_no).
+      await c.query(
+        `INSERT INTO seat_claims (event_id, seat_no, hold_id)
+         SELECT $1, s, $3 FROM unnest($2::int[]) AS s`,
+        [eventId, numbers, rows[0].id]
+      );
+      return rows[0];
+    });
+  } catch (err) {
+    if (err.code === "23505" && err.constraint === "seat_claims_pkey") {
+      // Everything above was rolled back. Tell the user which seats are gone.
+      const taken = await pool.query(
+        "SELECT seat_no FROM seat_claims WHERE event_id = $1 AND seat_no = ANY($2::int[]) ORDER BY seat_no",
+        [eventId, req.numbers || []]
+      );
+      const list = taken.rows.map((r) => r.seat_no);
+      throw new AppError(409, "SEAT_TAKEN",
+        list.length ? `Seat ${list.join(", ")} was just taken. Please pick another.` : "A seat was just taken. Please pick again.",
+        { taken: list });
     }
-    const { rows } = await c.query(
-      `INSERT INTO holds (event_id, user_id, seats, expires_at)
-       VALUES ($1, $2, $3, now() + make_interval(secs => $4))
-       RETURNING *, now() AS server_time`,
-      [eventId, userId, seats, HOLD_TTL_SECONDS]
-    );
-    return rows[0];
-  });
+    throw err;
+  }
 }
 
 /** Explain why a hold transition matched 0 rows (owner check happens here too: G4). */
@@ -138,10 +210,11 @@ async function confirmHold(userId, holdId, idempotencyKey) {
     }
     const h = upd.rows[0];
     // Seats move from "held" to "booked": `available` does not change.
+    // The seat_claims rows stay: the seats are still taken, now by a booking.
     const { rows } = await c.query(
-      `INSERT INTO bookings (hold_id, event_id, user_id, seats, idempotency_key)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [h.id, h.event_id, userId, h.seats, key]
+      `INSERT INTO bookings (hold_id, event_id, user_id, seats, seat_numbers, idempotency_key)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [h.id, h.event_id, userId, h.seats, h.seat_numbers, key]
     );
     return { booking: rows[0], replayed: false };
   });
@@ -179,7 +252,9 @@ async function cancelHold(userId, holdId) {
     );
     if (upd.rowCount === 0) throw await diagnoseHold(c, holdId, userId);
     const h = upd.rows[0];
+    // Lock order everywhere: hold -> event -> seat_claims (avoids deadlocks with createHold).
     await c.query("UPDATE events SET available = available + $2 WHERE id = $1", [h.event_id, h.seats]);
+    await c.query("DELETE FROM seat_claims WHERE hold_id = $1", [h.id]);
     return h;
   });
 }
@@ -202,6 +277,7 @@ async function cancelBooking(userId, bookingId) {
     }
     const b = upd.rows[0];
     await c.query("UPDATE events SET available = available + $2 WHERE id = $1", [b.event_id, b.seats]);
+    await c.query("DELETE FROM seat_claims WHERE hold_id = $1", [b.hold_id]);
     return b;
   });
 }
