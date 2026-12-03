@@ -1,101 +1,95 @@
-# Pvt Travels — Bus Seat Booking
+# Event Booking API
 
-A booking backend for limited-capacity bus trips: holds with a 2-minute TTL, seat-level conflict detection, idempotent confirm, and no oversell — ever.
-
-## Live app
-
-Deployed on Render: https://event-booking-latest.onrender.com
-
-## What it does
-
-| Feature | Detail |
-|---------|--------|
-| Accounts | Sign up / log in. Two roles: **user** (book seats) and **organiser** (add trips). |
-| Browse trips | Search by route, date, bus type. Live availability refreshes every 5 s. |
-| Hold seats | Pick exact seat numbers on a visual seat map. Hold lasts 2 minutes (configurable). |
-| Confirm booking | Idempotent: send an `Idempotency-Key` header; a retry returns the same booking. |
-| Cancel / expire | Cancelling or letting a hold expire returns seats to the pool immediately. |
-| My bookings | Lists all your holds and confirmed tickets with a PNR and seat numbers. |
-
-## The five guarantees
-
-| # | Guarantee | How it's enforced |
-|---|-----------|-------------------|
-| G1 | No oversell | `UPDATE events SET available = available - N WHERE available >= N` + `CHECK (available >= 0)` on the row. Two concurrent requests queue on the row lock; one loses. Seat-level: `PRIMARY KEY (event_id, seat_no)` on `seat_claims`. |
-| G2 | Holds self-expire | Background sweeper + lazy sweep on every read/hold. Single CTE: `UPDATE holds … RETURNING` → `DELETE FROM seat_claims` → `UPDATE events`. |
-| G3 | Idempotent confirm | `UNIQUE (user_id, idempotency_key)` and `UNIQUE (hold_id)` on `bookings`. Concurrent retries: first one wins, others find the committed row and return it. |
-| G4 | Owners only | User id comes from the verified JWT, never from the request body. All inventory mutations add `AND user_id = $2` to the `WHERE` clause. |
-| G5 | Books reconcile | `event_ledger` view recomputes `held + booked + available` from raw rows. Every event response includes `reconciled: true/false`. |
+A backend for booking seats at events. Users can hold seats, confirm bookings, and cancel. Organisers can create events.
 
 ## Stack
 
-- **Runtime**: Node.js 20 + Express 5
-- **Database**: Neon (serverless Postgres) — a single `DATABASE_URL` is all that's needed
-- **Auth**: JWT (bcryptjs for hashing)
-- **Hosting**: Render (free tier, Singapore region)
+| Part     | Technology                      |
+|----------|---------------------------------|
+| Backend  | Node.js 22, Express 5           |
+| Database | PostgreSQL (hosted on Neon)     |
+| Frontend | HTML, CSS, JavaScript           |
+| Login    | JWT tokens, bcrypt password hashing |
+| Hosting  | Render (free web service)       |
 
-## Running locally
+## Setup
 
 ```bash
-# 1. Clone
-git clone https://github.com/yourusername/event-booking.git
+git clone https://github.com/tharun9913/event-booking.git
 cd event-booking
-
-# 2. Install
-npm ci
-
-# 3. Configure
-cp .env.example .env
-# Edit .env: set DATABASE_URL to a Postgres connection string
-# (Neon free tier works; so does any local Postgres)
-
-# 4. Start
-npm run dev      # node --watch
-# or
-npm start
+npm install
+npm run dev
 ```
 
-The server runs on http://localhost:3000. It applies the schema automatically on startup (`src/schema.sql` is idempotent).
+Runs on http://localhost:3000
 
-## Environment variables
-
-| Variable | Required | Default | Notes |
-|----------|----------|---------|-------|
-| `DATABASE_URL` | Yes | — | Postgres connection string |
-| `JWT_SECRET` | Yes (prod) | insecure dev value | At least 32 random bytes |
-| `PORT` | No | 3000 | |
-| `HOLD_TTL_SECONDS` | No | 120 | Seconds before an unconfirmed hold expires |
-| `MAX_SEATS_PER_HOLD` | No | 10 | Max seats a user can hold in one request |
-| `SWEEP_INTERVAL_MS` | No | 5000 | Background sweeper interval |
-| `PG_POOL_MAX` | No | 10 | Postgres connection pool size |
-
-## Project layout
+## Project structure
 
 ```
 src/
-  schema.sql      — idempotent DDL; runs on every start
-  db.js           — pg Pool, tx() helper with deadlock retry
-  auth.js         — JWT sign/verify, requireAuth middleware
-  errors.js       — AppError and shorthand helpers
-  inventory.js    — ALL seat math: createHold, confirmHold, cancelHold, cancelBooking, sweeper
-  app.js          — Express app factory
-  server.js       — startup: migrate → sweeper → listen
-  routes/
-    auth.js       — POST /api/auth/signup, /login, GET /api/auth/me
-    events.js     — GET/POST /api/events, GET /api/events/:id, POST /api/events/:id/holds
-    me.js         — POST /api/holds/:id/confirm|cancel, POST /api/bookings/:id/cancel, GET /api/me/bookings
-    format.js     — formatHold, formatBooking serialisers
+  server.js       — entry point, Express setup
+  routes.js       — all API routes + response formatters
+  inventory.js    — seat hold and booking logic
+  auth.js         — JWT middleware
+  errors.js       — error helpers
+  db.js           — postgres pool + transactions
+  schema.sql      — database tables
 public/
-  index.html      — single HTML shell
-  app.js          — vanilla-JS SPA (~500 lines)
+  index.html      — frontend shell
+  app.js          — frontend SPA (vanilla JS)
   style.css       — styles
-render.yaml       — Render deploy blueprint
 ```
 
-## Deploying to Render
+## API endpoints
 
-1. Fork / push this repo.
-2. Go to Render → New → Blueprint → pick this repo.
-3. Render reads `render.yaml`. When prompted, paste your Neon `DATABASE_URL`.
-4. `JWT_SECRET` is auto-generated.
-5. First deploy runs `npm ci --omit=dev` then `npm start`. The schema is applied automatically.
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| POST | /api/auth/signup | — | Register |
+| POST | /api/auth/login | — | Login |
+| GET | /api/auth/me | ✓ | Current user |
+| GET | /api/health | — | Health check |
+| GET | /api/events | ✓ | List all trips |
+| POST | /api/events | organiser | Create a trip |
+| GET | /api/events/:id | ✓ | Trip detail + seat map |
+| POST | /api/events/:id/holds | ✓ | Hold seats |
+| POST | /api/holds/:id/confirm | ✓ | Confirm hold → booking |
+| POST | /api/holds/:id/cancel | ✓ | Release a hold |
+| POST | /api/bookings/:id/cancel | ✓ | Cancel a booking |
+| GET | /api/me/bookings | ✓ | My holds + bookings |
+
+
+
+## Neon PostgreSQL
+
+This project uses [Neon](https://neon.tech) — serverless Postgres in the cloud. No local Postgres or Docker needed.
+
+1. Create a free database at [neon.tech](https://neon.tech)
+2. Copy the connection string into your `.env`:
+
+```
+DATABASE_URL=postgresql://user:pass@host.neon.tech/dbname?sslmode=require
+```
+
+The schema (`src/schema.sql`) runs automatically on every startup — no manual migrations needed.
+
+## Render
+
+Deploy on [Render](https://render.com) for free:
+
+1. Push your code to GitHub
+2. Create a new **Web Service** on Render, point it at your repo
+3. Set the environment variables:
+   ```
+   DATABASE_URL=postgresql://...
+   JWT_SECRET=your-secret
+   NODE_ENV=production
+   ```
+4. Start command: `npm start`
+
+Render will build and deploy automatically on every push.
+
+## Live Demo
+
+
+
+
