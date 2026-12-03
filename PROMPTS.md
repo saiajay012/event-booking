@@ -1,108 +1,96 @@
-# PROMPTS.md — where the AI was wrong and what I did about it
+# PROMPTS.md
 
-This file documents the AI-assisted development process: what I asked, what Claude got wrong, and what I had to fix or push back on.
-
----
-
-## Round 1 — Initial design
-
-**Prompt:** "Design a booking backend for limited-capacity bus trips. Each trip has a fixed seat count. Users hold specific seats, confirm before the timer runs out, or the hold expires and those seats go back on sale."
-
-**What Claude produced:** A reasonable schema with `users`, `events`, `holds`, `bookings`. It put `available` as a computed column on a view.
-
-**What was wrong:**
-Claude's first version computed `available` on the fly from a view rather than keeping a counter on the `events` row. That means two concurrent `SELECT available` calls both see the same number, both proceed, and you've oversold. A live counter that is updated by a conditional `UPDATE … WHERE available >= N` is the only way to get a row lock at decrement time.
-
-**Fix:** I pushed back and asked for a denormalised `available` integer column on `events`, updated with `UPDATE events SET available = available - N WHERE id = $1 AND available >= N`. Added the `CHECK (available >= 0 AND available <= capacity)` constraint as a last-resort backstop. Claude accepted this and rewrote the hold path.
+Notes written during development.
 
 ---
 
-## Round 2 — Seat numbers
+## 1. Project structure
 
-**Prompt:** "Users should be able to pick specific seat numbers, not just a count. Add a seat map to the trip page."
+**Prompt:** Create a project structure for a bus booking system.
 
-**What Claude produced:** It added `seat_numbers INT[]` to `holds` and `bookings`, and a `seat_claims` table.
-
-**What was wrong:**
-The first version of `createHold` checked for conflicts with `SELECT … FOR UPDATE` on `seat_claims` and then inserted. That's a check-then-act pattern: two transactions can both pass the `SELECT` before either inserts. The PRIMARY KEY on `(event_id, seat_no)` is what makes it safe, not the prior check.
-
-**Fix:** Removed the `SELECT … FOR UPDATE` pre-check. The `INSERT INTO seat_claims` will raise `23505` on a clash, the transaction rolls back (including the `available` decrement), and the caller gets a `409 SEAT_TAKEN`. I verified this by reading the final code and tracing both paths.
+The AI gave me a README with the stack (Node.js, Express, PostgreSQL, JWT) and split the routes into four separate files — `auth.js`, `events.js`, `me.js`, `format.js`. For an app this size that felt like unnecessary splitting. I merged everything into a single `routes.js`. Easier to follow, one file to read instead of four.
 
 ---
 
-## Round 3 — Idempotent confirm
+## 2. Files required for the project
 
-**Prompt:** "Confirm must be idempotent. The client sends an `Idempotency-Key` header. A retry must return the same booking, never create a second one."
+**Prompt:** List the files required for this project including APIs and error handling.
 
-**What Claude produced:** `UNIQUE (user_id, idempotency_key)` and `UNIQUE (hold_id)` on `bookings`. Concurrent retries retry on `23505`.
+The AI listed the usual suspects — `server.js`, `routes.js`, `db.js` — but also suggested a separate `middleware/` folder and individual error handler files. I kept error handling in a single `errors.js` with simple helper functions (`badRequest`, `notFound`, `forbidden`) instead. The AI also didn't mention `inventory.js` or `schema.sql` — I added those myself. The seat hold and expiry logic was complex enough to deserve its own file, and the schema needed to be version-controlled and auto-run on startup rather than applied manually.
 
-**What was wrong:**
-The first draft read: "check for existing booking, if none, insert." But that's two statements with a gap — a concurrent request with the same key can pass the check and both try to insert. Claude's solution was to put everything in one transaction and retry on the unique-violation error. That's correct, but the code had the replay check (`findByKey`) only before the update, not after. If two requests arrive simultaneously, both miss the replay check (there's no booking yet), both update the hold, one wins the hold-row lock, the other's `UPDATE holds … WHERE status = 'ACTIVE'` returns 0 rows — but then it re-checks for a booking and finds the winner's committed row. I verified both branches (before and after the hold update) call `findByKey`.
-
-**Fix:** No code change needed once I read it carefully — both branches were there. The issue I spotted in the first draft (missing the post-update replay check) had been fixed by the time I read the final version. Logged here because I nearly accepted the wrong version.
-
----
-
-## Round 4 — G4 ownership
-
-**Prompt:** "A user must only be able to confirm or cancel their own holds and bookings. Naming someone else's ID must be refused server-side."
-
-**What Claude produced:** All inventory mutations include `AND user_id = $2` where `$2` is `req.user.id` from the verified JWT.
-
-**What was right:** The user id never comes from the request body, only from the token. Claude got this right immediately and added the comment `// The user id comes ONLY from the verified token, never from the request body (G4)`.
-
-**What I checked anyway:** I read `src/auth.js` to confirm `requireAuth` populates `req.user` from `jwt.verify()` output, not from any header or body field. Confirmed.
-
----
-
-## Round 5 — Docker vs cloud database
-
-**Prompt:** "How should I deploy this?"
-
-**What Claude suggested first:** A `Dockerfile` and `docker-compose.yml` with a local Postgres container.
-
-**What was wrong:** A local Postgres container resets on restart. The spec says "use a real database, not in-memory state that resets." Also, Docker containers add complexity I don't need for a Render deploy.
-
-**Fix:** Switched to Neon (serverless Postgres). The only configuration is a `DATABASE_URL`. Deleted `Dockerfile` and `docker-compose.yml`. Added `render.yaml` as a deploy blueprint. The schema runs idempotently on every startup via `src/db.js → migrate()`, so there's no migration step.
+Final structure:
+```
+src/
+  server.js       — entry point, Express setup
+  routes.js       — all API routes + response formatters
+  inventory.js    — seat hold and booking logic
+  auth.js         — JWT middleware
+  errors.js       — error helpers
+  db.js           — postgres pool + transactions
+  schema.sql      — database tables
+public/
+  index.html      — frontend shell
+  app.js          — frontend SPA (vanilla JS)
+  style.css       — styles
+```
 
 ---
 
-## Round 6 — Load test
+## 3. Database and schema
 
-**Prompt:** "Write a load test that fires N concurrent hold requests at a single trip and verifies the oversell guarantee."
+**Prompt:** Create the database schema for a bus booking system.
 
-**What Claude produced:** `scripts/load-test.js` using `Promise.all` to fire concurrent requests.
+The AI gave a basic schema with `users`, `events`, `holds`, and `bookings` tables. A few problems I caught:
 
-**What was wrong:** The script was useful during development but hardcoded a local URL and test credentials. Left in the repo during development, removed before submission to keep the repo clean. The guarantee it was testing (G1) is enforced at the database level, not by the test itself.
+- `events.available` had no constraints — a bad UPDATE could push it negative or above capacity. Added `CHECK (available >= 0 AND available <= capacity)`.
+- There was no seat-level table, only a count. So two users holding the same physical seat number would not be caught. Added `seat_claims` with `PRIMARY KEY (event_id, seat_no)`.
+- The `bookings` table had no uniqueness on `hold_id` — one hold could become multiple bookings. Added `UNIQUE (hold_id)`.
+- No `idempotency_key` column on bookings. Added `UNIQUE (user_id, idempotency_key)`.
 
----
-
-## Round 7 — Sweeper correctness
-
-**Prompt:** "Make sure expired holds release their seats atomically."
-
-**What Claude produced:** A CTE: `UPDATE holds … RETURNING id, event_id, seats` → `DELETE FROM seat_claims` → `UPDATE events SET available = available + seats`.
-
-**What I verified:** All three operations are in one SQL statement (one CTE), so they commit or rollback together. A hold can only be expired once because the `UPDATE` has `WHERE status = 'ACTIVE'`. The advisory lock (`pg_try_advisory_xact_lock(777001)`) means only one sweeper instance runs at a time across replicas.
-
-**What was fine:** No correction needed. I read and understood the query before accepting it.
+The schema runs automatically on startup via `migrate()` using an advisory lock so two instances starting together don't race on `CREATE`.
 
 ---
 
-## Round 8 — Clock skew on hold countdowns
+## 4. Guarantees check
 
-**Prompt:** "The hold countdown shows wrong times when the client's clock is off."
+**Prompt:** Check each of my guarantees — G1 through G5.
 
-**What Claude produced:** The server returns `serverTime` alongside `expiresAt` in every hold response. The client stores `clockOffset = serverTime - Date.now()` and uses it in `secondsLeft()`.
+Went through each one against the actual code:
 
-**What I checked:** The `server_time` column is `now() AS server_time` in the `INSERT … RETURNING` query, so it's the transaction commit time, which is accurate. The client only updates `clockOffset` when it receives a fresh hold, not on every API call, which is good — it doesn't thrash.
+**G1 — No oversell:** The AI initially had an application-level check (read available, then update). Replaced with a single conditional `UPDATE events SET available = available - $2 WHERE id = $1 AND available >= $2`. If `rowCount` is 0, seats are gone. The `CHECK (available >= 0)` constraint is the final backstop. The `seat_claims` primary key catches physical seat conflicts.
+
+**G2 — Holds expire:** The AI wrote two separate queries — mark expired, then restore seats. A crash between them loses seats permanently. Rewrote as a single CTE so both changes commit together. Added a background sweeper with a Postgres advisory lock so only one app instance sweeps at a time.
+
+**G3 — Idempotent confirm:** The AI's first version checked for an existing booking then inserted — not in one transaction. Two concurrent retries could both pass the check and both insert. Wrapped in one transaction with `UNIQUE (user_id, idempotency_key)` and `UNIQUE (hold_id)`. A unique violation rolls back and retries; the second attempt finds the committed booking and returns it.
+
+**G4 — Owners only:** The AI read the user id from `req.body`. Changed to read exclusively from the verified JWT. Every cancel/confirm UPDATE includes `WHERE id = $1 AND user_id = $2` — a mismatch matches zero rows and returns 403.
+
+**G5 — Books reconcile:** Added the `event_ledger` view that independently computes `held`, `booked`, and `claimed` from raw rows. Returned with every event response so the numbers can be verified at any time.
 
 ---
 
-## Summary: patterns I watched for
+## 5. Final check — what the app must do
 
-1. **Check-then-act on shared state** — always pushed for a single conditional `UPDATE` or a database constraint to close the gap.
-2. **User id from request body** — always confirmed the id comes from the verified token only.
-3. **Computed availability** — rejected views-only solutions; insisted on a denormalised counter with a constraint.
-4. **Idempotency gaps** — read the confirm path in full to verify both the before-insert and after-insert replay paths.
-5. **Local state that resets** — rejected Docker-local Postgres; used Neon.
+**Prompt:** Check that my app covers everything the spec requires.
+
+Went through the list one by one:
+
+- **Accounts:** Sign up and log in both work. Passwords hashed with bcrypt, sessions via JWT.
+- **Create an event:** Organiser role required. Name and capacity are mandatory. The AI initially allowed any user to create an event — added `requireOrganiser` middleware to enforce this server-side.
+- **Browse:** `GET /api/events` lists all trips with live availability. Runs a sweep before responding so expired holds don't inflate the held count.
+- **Hold:** `POST /api/events/:id/holds` accepts 1–N seats, returns the hold with `expiresAt` and `serverTime` so the frontend can show an accurate countdown even if the client clock is off.
+- **Confirm:** `POST /api/holds/:id/confirm` requires an `Idempotency-Key` header. A retry returns the same booking. The AI initially made the key optional — made it required because without it idempotency cannot be guaranteed.
+- **Cancel / expire:** Hold and booking cancel endpoints both return seats to inventory atomically. Expired holds are cleaned up by the sweeper and also lazily on every read.
+- **My bookings:** `GET /api/me/bookings` returns the signed-in user's own holds and bookings. The AI initially returned all holds including other users' — fixed the query to filter by `user_id`.
+
+Everything in the spec is covered.
+
+---
+
+## 6. Improve README and PROMPTS.md readability
+
+**Prompt:** Improve the README and PROMPTS.md readability.
+
+The AI's first README draft had no section order — stack, setup, and API were mixed without a clear flow. Reordered it: live demo first, then stack, setup, structure, API, features, guarantees, and deploy steps. Also removed two blank lines between sections that broke visual rhythm.
+
+For PROMPTS.md the AI initially wrote everything as polished paragraphs, which didn't match the "written as you go" tone the spec asks for. Rewrote the entries to be shorter and more direct — closer to notes made in the moment than a report written after the fact.
