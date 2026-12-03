@@ -146,7 +146,6 @@ async function authView() {
   let mode = "login";
   const draw = () => {
     view().innerHTML = `
-    <div class="hero small"><div><span class="badge">PVT Travels</span><h1>Your journey,<br>our priority.</h1><p>Pick your exact seat — nobody else can take it while it's yours.</p></div><div class="bus-emoji" aria-hidden="true">🚌</div></div>
     <div class="auth panel">
       <div class="tabs">
         <button data-m="login" class="${mode === "login" ? "on" : ""}">Log in</button>
@@ -182,46 +181,141 @@ const search = { from: "", to: "", date: "", type: "all" };
 
 function busCard(t) {
   const sold = t.available === 0;
+  const pct = Math.round(100 * (t.capacity - t.available) / t.capacity);
+  const availClass = t.available <= 5 ? "scarce" : "";
   return `<div class="bus-card">
     <div class="bus-top">
-      <div><div class="bus-name">${esc(t.name)}</div>
-        <div class="muted">${esc(t.busType || "Bus")} · ${t.capacity} seats</div></div>
-      <div><div class="time">${fmtTime(t.startsAt)}</div><div class="muted">${esc(t.from || "")}</div></div>
-      <div class="arrow" aria-hidden="true">→</div>
-      <div><div class="muted">${fmtDate(t.startsAt)}</div><div class="muted">${esc(t.to || "")}</div></div>
+      <div class="bus-info">
+        <div class="bus-name">${esc(t.name)}</div>
+        <div class="bus-meta"><span class="type-badge">${esc(t.busType || "Bus")}</span><span class="muted">${t.capacity} seats</span></div>
+      </div>
+      <div class="bus-route">
+        <div class="route-city"><span class="city-time">${fmtTime(t.startsAt)}</span><span class="city-name">${esc(t.from || "")}</span></div>
+        <div class="route-mid"><span class="route-line"></span><span class="route-arrow" aria-hidden="true">🚌</span><span class="route-line"></span></div>
+        <div class="route-city right"><span class="city-name">${esc(t.to || "")}</span><span class="city-date">${fmtDate(t.startsAt)}</span></div>
+      </div>
       <div class="fare">${money(t.fare)}${t.fare != null ? "<small>/seat</small>" : ""}</div>
     </div>
     <div class="bus-bottom">
-      <div style="flex:1;min-width:180px">
+      <div class="avail-wrap">
         <div class="bar"><i class="b" style="width:${(100 * t.booked / t.capacity).toFixed(1)}%"></i><i class="h" style="width:${(100 * t.held / t.capacity).toFixed(1)}%"></i></div>
-        <span class="muted"><b style="color:var(--green)">${t.available}</b> seats left${t.held ? ` · ${t.held} on hold` : ""}${t.venue ? " · Boarding: " + esc(t.venue) : ""}</span>
+        <div class="avail-row">
+          <span class="${availClass}"><b style="color:${t.available <= 5 ? "var(--red)" : "var(--green)"}">${t.available}</b> seat${t.available === 1 ? "" : "s"} left${t.held ? ` · <span class="muted">${t.held} on hold</span>` : ""}</span>
+          ${t.venue ? `<span class="muted boarding">📍 ${esc(t.venue)}</span>` : ""}
+        </div>
       </div>
-      <a class="btn ${sold ? "disabled" : ""}" href="/trips/${t.id}">${sold ? "Sold out" : "View seats →"}</a>
+      <a class="btn ${sold ? "disabled" : ""}" href="/trips/${t.id}">${sold ? "Sold out" : "View trip →"}</a>
     </div>
   </div>`;
 }
 
+// Custom dropdown: a hidden input carries the value so FormData and "input" listeners keep working.
+function dropdown(name, value, items, label) {
+  const cur = items.find((i) => i.v === value) || items[0];
+  return `<div class="dd">
+    <input type="hidden" name="${name}" value="${esc(cur.v)}">
+    <button type="button" class="dd-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="${esc(label)}"><span class="dd-val">${esc(cur.l)}</span></button>
+    <ul class="dd-menu" role="listbox" tabindex="-1" hidden>
+      ${items.map((i) => `<li role="option" tabindex="-1" data-v="${esc(i.v)}" aria-selected="${i === cur}">${esc(i.l)}</li>`).join("")}
+    </ul>
+  </div>`;
+}
+
+function setDropdown(dd, v) {
+  const opts = [...dd.querySelectorAll("[role=option]")];
+  const opt = opts.find((o) => o.dataset.v === v) || opts[0];
+  dd.querySelector("input").value = opt.dataset.v;
+  dd.querySelector(".dd-val").textContent = opt.textContent;
+  opts.forEach((o) => o.setAttribute("aria-selected", String(o === opt)));
+}
+
+function toggleDropdown(dd, open) {
+  const btn = dd.querySelector(".dd-btn"), menu = dd.querySelector(".dd-menu");
+  dd.classList.toggle("open", open);
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+  if (open) (menu.querySelector("[aria-selected=true]") || menu.firstElementChild).focus();
+}
+
+let ddOutsideWired = false;
+function wireDropdowns(root) {
+  if (!ddOutsideWired) {
+    ddOutsideWired = true;
+    document.addEventListener("click", (e) => {
+      document.querySelectorAll(".dd.open").forEach((d) => { if (!d.contains(e.target)) toggleDropdown(d, false); });
+    });
+  }
+  root.querySelectorAll(".dd").forEach((dd) => {
+    const btn = dd.querySelector(".dd-btn"), menu = dd.querySelector(".dd-menu");
+    const choose = (opt) => {
+      setDropdown(dd, opt.dataset.v);
+      toggleDropdown(dd, false);
+      btn.focus();
+      dd.querySelector("input").dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    btn.onclick = () => {
+      root.querySelectorAll(".dd.open").forEach((d) => { if (d !== dd) toggleDropdown(d, false); });
+      toggleDropdown(dd, !dd.classList.contains("open"));
+    };
+    btn.onkeydown = (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); toggleDropdown(dd, true); }
+    };
+    menu.onclick = (e) => { const o = e.target.closest("[role=option]"); if (o) choose(o); };
+    menu.onkeydown = (e) => {
+      const opts = [...menu.querySelectorAll("[role=option]")];
+      const i = opts.indexOf(document.activeElement);
+      const go = (n) => { e.preventDefault(); opts[(n + opts.length) % opts.length].focus(); };
+      if (e.key === "ArrowDown") go(i + 1);
+      else if (e.key === "ArrowUp") go(i - 1);
+      else if (e.key === "Home") go(0);
+      else if (e.key === "End") go(opts.length - 1);
+      else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (i >= 0) choose(opts[i]); }
+      else if (e.key === "Escape") { e.preventDefault(); toggleDropdown(dd, false); btn.focus(); }
+      else if (e.key === "Tab") toggleDropdown(dd, false);
+    };
+  });
+}
+
 async function tripsView() {
-  const cityOpts = (sel) => `<option value="">Any</option>` + CITIES.map((c) => `<option ${sel === c ? "selected" : ""}>${c}</option>`).join("");
+  const cityItems = [{ v: "", l: "Any" }, ...CITIES.map((c) => ({ v: c, l: c }))];
+  const typeItems = [{ v: "all", l: "All types" }, ...BUS_TYPES.map((t) => ({ v: t, l: t }))];
   view().innerHTML = `
-    <div class="page-header">
-      <div><h1>Search Buses</h1><p class="muted">Live availability · seat locked while you book</p></div>
+    <div class="trips-hero">
+      <div class="trips-hero-text">
+        <h1>Find your bus</h1>
+        <p>Live seats · locked while you book · no surprises</p>
+      </div>
       ${session.user.role === "organiser" ? `<a class="btn" href="/trips/new">+ Add a trip</a>` : ""}
     </div>
     <form class="searchbox" id="searchForm">
-      <div><label>From</label><select name="from">${cityOpts(search.from)}</select></div>
-      <div><label>To</label><select name="to">${cityOpts(search.to)}</select></div>
-      <div><label>Date</label><input type="date" name="date" value="${search.date}"></div>
-      <div><label>Bus type</label><select name="type"><option value="all">All types</option>${BUS_TYPES.map((t) => `<option ${search.type === t ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+      <div class="sf"><span class="sf-icon">📍</span><div class="sf-field"><label>From</label>${dropdown("from", search.from, cityItems, "From city")}</div><button type="button" class="sf-swap" id="swapBtn" title="Swap cities">⇄</button></div>
+      <div class="sf"><span class="sf-icon">🏁</span><div class="sf-field"><label>To</label>${dropdown("to", search.to, cityItems, "To city")}</div></div>
+      <div class="sf"><span class="sf-icon">📅</span><div class="sf-field"><label>Date</label><input type="date" name="date" value="${search.date}" min="${new Date().toLocaleDateString("en-CA")}"></div></div>
+      <div class="sf"><span class="sf-icon">🚌</span><div class="sf-field"><label>Bus type</label>${dropdown("type", search.type, typeItems, "Bus type")}</div></div>
+      <button type="submit" class="sf-search-btn"><svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="17" y1="17" x2="22" y2="22"/></svg>Search</button>
     </form>
-    <div class="row" style="margin-top:26px"><div><h2 style="margin:0">Available buses</h2><p class="muted" id="count">Loading…</p></div></div>
+    <div class="results-header">
+      <span id="count" class="muted">Loading…</span>
+      <span class="live-dot" title="Auto-refreshes every 5 s">● Live</span>
+    </div>
     <div id="results"></div>`;
 
   const form = $("#searchForm");
-  form.oninput = () => {
+  const syncSearch = () => {
     const f = new FormData(form);
     Object.assign(search, { from: f.get("from"), to: f.get("to"), date: f.get("date"), type: f.get("type") });
     drawResults();
+  };
+  form.oninput = syncSearch;
+  form.onsubmit = (e) => { e.preventDefault(); syncSearch(); };
+  wireDropdowns(form);
+  const dateInput = form.date;
+  dateInput.closest(".sf").addEventListener("click", () => { try { dateInput.showPicker(); } catch {} });
+  $("#swapBtn").onclick = () => {
+    const [from, to] = [form.from.value, form.to.value];
+    setDropdown(form.from.closest(".dd"), to);
+    setDropdown(form.to.closest(".dd"), from);
+    syncSearch();
   };
 
   let trips = [];
@@ -230,9 +324,9 @@ async function tripsView() {
       (!search.from || t.from === search.from) && (!search.to || t.to === search.to) &&
       (search.type === "all" || t.busType === search.type) &&
       (!search.date || (t.startsAt && new Date(t.startsAt).toLocaleDateString("en-CA") === search.date)));
-    $("#count").textContent = `${list.length} bus${list.length === 1 ? "" : "es"} found · refreshes every 5 s`;
+    $("#count").textContent = `${list.length} bus${list.length === 1 ? "" : "es"} found`;
     $("#results").innerHTML = list.length ? list.map(busCard).join("")
-      : `<div class="panel empty"><div style="font-size:40px">🚌</div><h3>No buses found</h3><p>Try another route or date.${session.user.role === "organiser" ? " Or add a trip." : ""}</p></div>`;
+      : `<div class="panel empty"><div style="font-size:48px;margin-bottom:4px">🛣️</div><h3>No buses on this route</h3><p class="muted">Try a different date, city or bus type.${session.user.role === "organiser" ? `<br><a href="/trips/new">Add a trip →</a>` : ""}</p></div>`;
   };
   const load = async () => { trips = (await api("GET", "/api/events")).events; drawResults(); };
   await load();
@@ -252,7 +346,7 @@ async function newTripView() {
       <div class="span2"><label>Operator / bus name</label><input name="name" required maxlength="120" placeholder="e.g. Orange Private Travels"></div>
       <div><label>From</label><input name="from" list="cities" required maxlength="60" placeholder="Kadapa"></div>
       <div><label>To</label><input name="to" list="cities" required maxlength="60" placeholder="Hyderabad"></div>
-      <div><label>Departure</label><input name="startsAt" type="datetime-local" required></div>
+      <div><label>Departure</label><input name="startsAt" type="datetime-local" required placeholder="yyyy-mm-dd --:--" class="dt-input"></div>
       <div><label>Boarding point</label><input name="venue" maxlength="120" placeholder="e.g. Kadapa RTC Complex"></div>
       <div><label>Bus type</label><select name="busType">${BUS_TYPES.map((t) => `<option>${t}</option>`).join("")}</select></div>
       <div><label>Total seats</label><input name="capacity" type="number" min="1" max="60" required value="24"></div>
@@ -294,7 +388,7 @@ function seatMap(trip, seats, selected) {
     let html = "";
     for (let i = 0; i < list.length; i += 4) {
       const r = list.slice(i, i + 4);
-      html += `<div class="seat-row">${seatBtn(r[0])}${r[1] ? seatBtn(r[1]) : "<span></span>"}<div class="aisle">aisle</div>${r[2] ? seatBtn(r[2]) : "<span></span>"}${r[3] ? seatBtn(r[3]) : "<span></span>"}</div>`;
+      html += `<div class="seat-row">${seatBtn(r[0])}${r[1] ? seatBtn(r[1]) : "<span></span>"}<span></span>${r[2] ? seatBtn(r[2]) : "<span></span>"}${r[3] ? seatBtn(r[3]) : "<span></span>"}</div>`;
     }
     return html;
   };
@@ -321,15 +415,14 @@ async function tripView(id) {
 
     view().innerHTML = `
       <a href="/trips" class="back-link">← Back to buses</a>
-      <div class="panel trip-head">
-        <div><h1>${route(t)}</h1>
-          <p class="muted">${esc(t.name)} · ${esc(t.busType || "")} · ${fmtDate(t.startsAt)} ${fmtTime(t.startsAt)}${t.venue ? " · Boarding: " + esc(t.venue) : ""}</p></div>
-        <div class="fare">${money(t.fare)}<small>/seat</small></div>
-        <div class="stats">
-          <div class="stat"><b>${t.capacity}</b><span>Seats</span></div>
-          <div class="stat"><b>${t.booked}</b><span>Booked</span></div>
-          <div class="stat"><b>${t.held}</b><span>On hold</span></div>
-          <div class="stat av"><b>${t.available}</b><span>Available</span></div>
+      <div class="trip-head">
+        <div class="trip-head-left">
+          <h1>${route(t)}</h1>
+          <p class="muted">${esc(t.name)} · ${esc(t.busType || "")} · ${fmtDate(t.startsAt)} ${fmtTime(t.startsAt)}${t.venue ? " · Boarding: " + esc(t.venue) : ""}</p>
+        </div>
+        <div class="trip-head-right">
+          <div class="fare">${money(t.fare)}<small>/seat</small></div>
+          <div class="trip-avail">● ${t.available} available</div>
         </div>
       </div>
 
@@ -345,12 +438,12 @@ async function tripView(id) {
         </div>
 
         <div class="side">
-          <div class="panel">
+          <div class="panel selection-panel">
             <h2>Your selection</h2>
-            <p>${pick.length ? `<b>${seatList(pick, t.capacity, t.busType)}</b>` : `<span class="muted">Tap free seats on the map.</span>`}</p>
-            <div class="row" style="margin:12px 0"><span class="muted">Total</span><span class="total">${money((t.fare || 0) * pick.length)}</span></div>
+            <p style="min-height:20px">${pick.length ? `<b style="font-size:15px">${seatList(pick, t.capacity, t.busType)}</b>` : `<span class="muted">Tap free seats on the map.</span>`}</p>
+            <div class="total-row"><span class="muted">${pick.length} seat${pick.length === 1 ? "" : "s"} · Total</span><span class="total">${money((t.fare || 0) * pick.length)}</span></div>
             <button class="btn" id="holdBtn" style="width:100%" ${pick.length ? "" : "disabled"}>Hold ${pick.length || ""} seat${pick.length === 1 ? "" : "s"}</button>
-            <p class="muted" style="margin-top:10px">Held seats are yours for 2 minutes. Confirm before the timer ends.</p>
+            <p class="muted" style="margin-top:10px;font-size:12px">Held seats are yours for 2 minutes. Confirm before the timer ends.</p>
           </div>
           <div class="panel">
             <h2>Your holds &amp; tickets</h2>
