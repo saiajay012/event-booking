@@ -1,3 +1,4 @@
+require("dotenv").config();
 const { createApp } = require("./app");
 const { pool, migrate } = require("./db");
 const { startSweeper } = require("./inventory");
